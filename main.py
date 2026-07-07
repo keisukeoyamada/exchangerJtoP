@@ -3,6 +3,8 @@ import datetime
 import glob
 import os
 from pathlib import Path
+import shutil
+
 
 import img2pdf
 import PyPDF2
