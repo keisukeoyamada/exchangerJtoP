@@ -1,71 +1,112 @@
-# https://kimamani89.com/2019/05/06/post-475/
-import datetime
-import glob
 import os
-from pathlib import Path
+import re
 import shutil
-
+import sys
+from collections import Counter
+from pathlib import Path
 
 import img2pdf
-import PyPDF2
-from PIL import Image
+from PyPDF2 import PdfReader
 
-# このスクリプトの場所を基点にする
-script_dir = Path(__file__).parent
+# Use the location of this script as the base directory
+script_dir = Path(__file__).resolve().parent
 
 jpg_root = script_dir / "jpg"
-pdf_root = script_dir / "pdf"
 output_root = script_dir / "output"
 processed_root = jpg_root / "processed"
 
-# 必要なフォルダがなければ作成
-os.makedirs(pdf_root, exist_ok=True)
-os.makedirs(output_root, exist_ok=True)
-os.makedirs(processed_root, exist_ok=True)
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
-# 画像を読み込み、pdfファイルに変換
-for subdir in jpg_root.iterdir():
-    # processedフォルダは処理対象外
-    if not subdir.is_dir() or subdir.name == "processed":
-        continue
-    # サブフォルダごとにpdf保存先を作成
-    pdf_path = pdf_root / subdir.name
-    os.makedirs(pdf_path, exist_ok=True)
 
-    for i in os.listdir(subdir):
-        # 画像ファイルのみ処理
-        if not i.lower().endswith((".jpg", ".jpeg", ".png")):
-            continue
-        img_path = subdir / i
-        pdf_name = pdf_path / ("PDF_" + i[0:9] + ".pdf")
-        img = Image.open(img_path)
-        cov_pdf = img2pdf.convert(str(img_path))
-        with open(pdf_name, "wb") as file:
-            file.write(cov_pdf)
-        img.close()
+def is_image(path):
+    return path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
 
-    # 複数のpdfファイルを結合する
-    merge = PyPDF2.PdfMerger()
-    pdf_files = sorted(os.listdir(pdf_path))
-    for j in pdf_files:
-        pdf_file_path = pdf_path / j
-        if os.path.getsize(pdf_file_path) == 0:
-            continue
-        merge.append(pdf_file_path)
 
-    now = datetime.datetime.now()
-    # output_pdf = output_root / f"{subdir.name}_output_{now.strftime('%Y%m%d_%H%M%S')}.pdf"
+def natural_key(path):
+    """Compare digit runs as numbers, so that 2.jpg comes before 10.jpg."""
+    key = []
+    for token in re.findall(r"[0-9]+|[^0-9]", path.stem.lower()):
+        if token.isdecimal():
+            # Rank numbers where "0" sits, so symbols like "#" still come first
+            key.append((ord("0"), int(token)))
+        else:
+            key.append((ord(token), 0))
+    return key
+
+
+def order_pages(images):
+    """Preprocessing: decide the page order without renaming the originals."""
+    keys = {tuple(natural_key(p)) for p in images}
+    if len(keys) == len(images):
+        return sorted(images, key=natural_key)
+
+    # e.g. 0001.jpg and 001.jpg are both "1", so numeric order would interleave
+    # two series. Split them by digit width and put the smaller one (usually
+    # the cover pages) first. This is a heuristic, hence the warning.
+    print("  注意: 番号が重複しています。少数派の桁数を表紙とみなし先頭に置きます（要目視確認）")
+
+    def digit_width(path):
+        return max((len(run) for run in re.findall(r"[0-9]+", path.stem)), default=0)
+
+    series_size = Counter(digit_width(p) for p in images)
+    return sorted(
+        images,
+        key=lambda p: (series_size[digit_width(p)], digit_width(p), natural_key(p), p.name),
+    )
+
+
+def convert_folder(subdir):
+    """Merge all images in a folder into one PDF and return the page count."""
+    images = order_pages([p for p in subdir.iterdir() if is_image(p)])
+    if not images:
+        raise ValueError("直下に画像がありません")
+
+    nested_count = sum(is_image(p) for p in subdir.rglob("*")) - len(images)
+    if nested_count:
+        print(f"  注意: サブフォルダ内の画像{nested_count}枚は対象外です")
+
+    destination = processed_root / subdir.name
+    if destination.exists():
+        raise FileExistsError(f"processed に同名フォルダがあります: {subdir.name}")
+
+    # Write to a temporary name so a failure never leaves a broken PDF behind
     output_pdf = output_root / f"{subdir.name}.pdf"
-    merge.write(output_pdf)
-    merge.close()
+    temp_pdf = output_root / f"{subdir.name}.pdf.tmp"
+    try:
+        with open(temp_pdf, "wb") as file:
+            img2pdf.convert([str(p) for p in images], outputstream=file)
 
-    # 結合素材となったpdfを削除
-    for file in pdf_path.glob("PDF_*.pdf"):
-        os.remove(file)
+        # Every image must have become exactly one page
+        page_count = len(PdfReader(str(temp_pdf)).pages)
+        if page_count != len(images):
+            raise RuntimeError(f"ページ数不一致: 画像{len(images)}枚 / PDF {page_count}ページ")
+        os.replace(temp_pdf, output_pdf)
+    finally:
+        temp_pdf.unlink(missing_ok=True)
 
-    # 処理済みサブフォルダを processed フォルダに移動
-    # os.rename(subdir, processed_root / subdir.name)
-    shutil.move(str(subdir), str(processed_root / subdir.name))
+    shutil.move(str(subdir), str(destination))
+    return page_count
 
 
-print("変換終了")
+def main():
+    output_root.mkdir(exist_ok=True)
+    processed_root.mkdir(parents=True, exist_ok=True)
+
+    failed = []
+    for subdir in sorted(jpg_root.iterdir()):
+        if not subdir.is_dir() or subdir.name == "processed":
+            continue
+        print(subdir.name)
+        try:
+            print(f"  OK: {convert_folder(subdir)}ページ")
+        except Exception as error:
+            # Keep the failed folder in jpg/ and continue with the next one
+            print(f"  失敗: {error}")
+            failed.append(subdir.name)
+
+    print(f"変換終了（失敗 {len(failed)}件）")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
