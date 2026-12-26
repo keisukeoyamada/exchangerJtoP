@@ -3,6 +3,7 @@ import datetime
 import glob
 import os
 from pathlib import Path
+import re
 import shutil
 
 
@@ -37,7 +38,7 @@ for subdir in jpg_root.iterdir():
         if not i.lower().endswith((".jpg", ".jpeg", ".png")):
             continue
         img_path = subdir / i
-        pdf_name = pdf_path / ("PDF_" + i[0:9] + ".pdf")
+        pdf_name = pdf_path / ("PDF_" + i + ".pdf")
         img = Image.open(img_path)
         cov_pdf = img2pdf.convert(str(img_path))
         with open(pdf_name, "wb") as file:
@@ -46,12 +47,21 @@ for subdir in jpg_root.iterdir():
 
     # 複数のpdfファイルを結合する
     merge = PyPDF2.PdfMerger()
-    pdf_files = sorted(os.listdir(pdf_path))
+    # Compare digit runs as numbers so that 2 comes before 10
+    pdf_files = sorted(
+        os.listdir(pdf_path),
+        key=lambda name: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)],
+    )
     for j in pdf_files:
         pdf_file_path = pdf_path / j
         if os.path.getsize(pdf_file_path) == 0:
             continue
         merge.append(pdf_file_path)
+
+    # Stop before writing if any page was lost
+    image_count = sum(i.lower().endswith((".jpg", ".jpeg", ".png")) for i in os.listdir(subdir))
+    if len(merge.pages) != image_count:
+        raise RuntimeError(f"{subdir.name}: 画像{image_count}枚 / PDF {len(merge.pages)}ページ")
 
     now = datetime.datetime.now()
     # output_pdf = output_root / f"{subdir.name}_output_{now.strftime('%Y%m%d_%H%M%S')}.pdf"
